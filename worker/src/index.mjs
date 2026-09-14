@@ -14,7 +14,9 @@
 //        client-side scrape can't reach.
 //
 // A cron (see wrangler.toml, every 2 min) accumulates into Workers KV even when
-// the app is closed. A lightweight regex parser keeps CPU within budget.
+// the app is closed. Each pass handles only FEEDS_PER_PASS feeds (the ones
+// longest un-attempted) and a lightweight regex parser keeps CPU within the
+// free tier's 10ms budget.
 
 import SEEDS from '../../src/data/seed-feeds.json';
 
@@ -30,6 +32,11 @@ const PROXY_MAX_BYTES = 2 * 1024 * 1024;
 const LIVE_TTL = 60; // seconds to cache a /live lookup
 const FETCH_TIMEOUT_MS = 8000;
 const MAX_ITEMS_PER_FETCH = 40; // per feed, per collection pass
+// Feeds fetched+parsed per pass. The free tier allows 10ms CPU per invocation
+// and a full 22-feed pass measured ~25ms cold, which is exactly how the cron
+// silently died (outcome: exceededCpu). Each pass takes the feeds that have
+// gone longest without an attempt, so every feed cycles every ~6-8 minutes.
+const FEEDS_PER_PASS = 6;
 const MAX_ITEMS_PER_DAY = 150; // per feed, accumulated over the day
 const DAY_TTL_SECONDS = 60 * 60 * 26; // KV entry lives ~26h → auto-wipes next day
 const RETRIES = 2;
@@ -44,7 +51,7 @@ const CORS = {
 export default {
   // Cron: accumulate into the current KST day's bucket, independent of clients.
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(accumulate(env));
+    ctx.waitUntil(accumulateOnce(env));
   },
 
   async fetch(request, env, ctx) {
@@ -118,19 +125,54 @@ function dayKey(ts = Date.now()) {
 
 async function accumulate(env) {
   const key = dayKey();
-  const prev = await env.SNAPSHOT.get(key, 'json');
-  const fresh = await collect();
+  let prev = await env.SNAPSHOT.get(key, 'json');
+  if (!prev) {
+    // New KST day: start from yesterday's document so panels never go blank
+    // while the passes catch up; every feed is marked due immediately.
+    const y = await env.SNAPSHOT.get(dayKey(Date.now() - 86_400_000), 'json');
+    if (y) prev = { ...y, feeds: y.feeds.map((f) => ({ ...f, attemptedAt: 0 })) };
+  }
+  const prevByUrl = new Map((prev?.feeds ?? []).map((f) => [f.feedUrl, f]));
+  const due = SEEDS.map((seed) => ({
+    seed,
+    at: prevByUrl.get(seed.feedUrl ?? seed.url)?.attemptedAt ?? 0,
+  }))
+    .sort((a, b) => a.at - b.at)
+    .slice(0, FEEDS_PER_PASS)
+    .map((x) => x.seed);
+  const fresh = await Promise.all(due.map(collectOne));
   const merged = mergeDay(prev, fresh);
   await env.SNAPSHOT.put(key, JSON.stringify(merged), { expirationTtl: DAY_TTL_SECONDS });
+  console.log(`pass: ${fresh.filter((f) => f.ok).length}/${fresh.length} ok — ${due.map((d) => d.title).join(', ')}`);
   return merged;
 }
 
+/** Fold one pass's results into the day document. Feeds not in this pass keep
+ *  their previous state; the output always lists every seed, in seed order. */
 function mergeDay(prev, fresh) {
+  const now = Date.now();
   const prevByUrl = new Map((prev?.feeds ?? []).map((f) => [f.feedUrl, f]));
-  const feeds = fresh.feeds.map((ff) => {
-    const pf = prevByUrl.get(ff.feedUrl);
+  const freshByUrl = new Map(fresh.map((f) => [f.feedUrl, f]));
+  const feeds = SEEDS.map((seed) => {
+    const feedUrl = seed.feedUrl ?? seed.url;
+    const pf = prevByUrl.get(feedUrl);
+    const ff = freshByUrl.get(feedUrl);
+    if (!ff) {
+      return (
+        pf ?? {
+          inputUrl: seed.url,
+          feedUrl,
+          title: seed.title,
+          kind: seed.kind,
+          live: seed.live,
+          ok: false,
+          attemptedAt: 0,
+          items: [],
+        }
+      );
+    }
     const prevItems = pf?.items ?? [];
-    // If this pass failed, keep whatever we already had for the day.
+    // If this fetch failed, keep whatever we already had for the day.
     const freshItems = ff.ok ? ff.items : [];
     const byId = new Map();
     for (const it of prevItems) byId.set(it.id, it);
@@ -146,21 +188,18 @@ function mergeDay(prev, fresh) {
       live: ff.live,
       ok: ff.ok || prevItems.length > 0,
       error: ff.ok ? undefined : ff.error,
+      attemptedAt: now,
+      fetchedAt: ff.ok ? now : pf?.fetchedAt,
       items,
     };
   });
   return {
-    generatedAt: Date.now(),
+    generatedAt: now,
     day: kstDate(),
     okCount: feeds.filter((f) => f.ok).length,
     total: feeds.length,
     feeds,
   };
-}
-
-async function collect() {
-  const feeds = await Promise.all(SEEDS.map(collectOne));
-  return { feeds };
 }
 
 async function collectOne(seed) {
@@ -286,8 +325,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseXml(xml) {
   const isAtom = /<feed[\s>]/i.test(xml.slice(0, 2000)) || /<entry[\s>]/i.test(xml);
+  const tag = isAtom ? 'entry' : 'item';
+  // Cut the document after the first MAX_ITEMS_PER_FETCH items BEFORE any regex
+  // touches it. Feeds are newest-first, and some (OpenAI's is 700KB / 1,200
+  // items) would otherwise blow the free tier's 10ms CPU budget on their own.
+  xml = truncateAfterItems(xml, tag, MAX_ITEMS_PER_FETCH);
   const title = decode(stripCdata(firstTag(xml, 'title'))) || 'Untitled';
-  const blocks = matchAll(xml, isAtom ? 'entry' : 'item');
+  const blocks = matchAll(xml, tag);
   const items = blocks.map((block, i) => (isAtom ? atomItem(block, i) : rssItem(block, i)));
   return { title, items };
 }
@@ -318,6 +362,17 @@ function atomItem(b, i) {
     pubDate: toMs(firstTag(b, 'published') || firstTag(b, 'updated')),
     author: decode(stripCdata(innerTag(firstBlock(b, 'author') || '', 'name'))) || undefined,
   };
+}
+
+function truncateAfterItems(xml, tag, n) {
+  const close = `</${tag}>`;
+  let pos = 0;
+  for (let i = 0; i < n; i++) {
+    const at = xml.indexOf(close, pos);
+    if (at < 0) return xml; // fewer than n items — keep everything
+    pos = at + close.length;
+  }
+  return xml.slice(0, pos);
 }
 
 function firstTag(s, tag) {

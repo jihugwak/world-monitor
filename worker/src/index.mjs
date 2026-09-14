@@ -302,29 +302,45 @@ function json(obj, status = 200, cacheControl) {
 
 /** Read a body incrementally and stop once `count` items (`</item>` or
  *  `</entry>`) have closed — so a 700KB feed costs only the ~40 items we keep
- *  (CPU is charged for every byte decoded). */
-const ITEM_CLOSE = /<\/(?:item|entry)>/g;
+ *  (CPU is charged for every byte decoded). Chunks are kept in an array and
+ *  joined once; each chunk is scanned with indexOf (no regex, no repeated
+ *  flattening of a growing string). */
 async function readUntil(body, count) {
   const reader = body.getReader();
   const dec = new TextDecoder();
-  let text = '';
+  const parts = [];
+  let carry = ''; // tail of the previous chunk, so a close tag split across chunks is still seen
   let seen = 0;
-  let scanFrom = 0;
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
-    text += dec.decode(value, { stream: true });
-    ITEM_CLOSE.lastIndex = scanFrom;
-    let m;
-    while ((m = ITEM_CLOSE.exec(text))) {
+    const chunk = dec.decode(value, { stream: true });
+    const scan = carry + chunk;
+    let hit = -1;
+    let pos = 0;
+    for (;;) {
+      const a = scan.indexOf('</item>', pos);
+      const b = scan.indexOf('</entry>', pos);
+      const at = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+      if (at < 0) break;
+      pos = at + (at === a ? 7 : 8);
       if (++seen >= count) {
-        reader.cancel().catch(() => {});
-        return text.slice(0, m.index + m[0].length);
+        hit = pos;
+        break;
       }
     }
-    scanFrom = Math.max(0, text.length - 8); // a close tag may straddle chunks
+    if (hit >= 0) {
+      parts.push(chunk.slice(0, hit - carry.length));
+      reader.cancel().catch(() => {});
+      return parts.join('');
+    }
+    parts.push(chunk);
+    // Keep at most 7 trailing chars (a split `</entry>` leaves ≤7 behind), and
+    // never anything before the last counted match, so nothing is counted twice.
+    carry = scan.slice(Math.max(pos, scan.length - 7));
   }
-  return text + dec.decode();
+  parts.push(dec.decode());
+  return parts.join('');
 }
 
 async function fetchText(url, stopAfter) {
@@ -352,14 +368,11 @@ async function fetchText(url, stopAfter) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseXml(xml) {
-  const isAtom = /<feed[\s>]/i.test(xml.slice(0, 2000)) || /<entry[\s>]/i.test(xml);
+  const head = xml.slice(0, 2000).toLowerCase();
+  const isAtom = head.includes('<feed ') || head.includes('<feed>') || xml.includes('<entry');
   const tag = isAtom ? 'entry' : 'item';
-  // Cut the document after the first MAX_ITEMS_PER_FETCH items BEFORE any regex
-  // touches it. Feeds are newest-first, and some (OpenAI's is 700KB / 1,200
-  // items) would otherwise blow the free tier's 10ms CPU budget on their own.
-  xml = truncateAfterItems(xml, tag, MAX_ITEMS_PER_FETCH);
   const title = decode(stripCdata(firstTag(xml, 'title'))) || 'Untitled';
-  const blocks = matchAll(xml, tag);
+  const blocks = tagBlocks(xml, tag, MAX_ITEMS_PER_FETCH);
   const items = blocks.map((block, i) => (isAtom ? atomItem(block, i) : rssItem(block, i)));
   return { title, items };
 }
@@ -379,63 +392,104 @@ function rssItem(b, i) {
 
 function atomItem(b, i) {
   let link = '';
-  const links = [...b.matchAll(/<link\b[^>]*>/gi)].map((m) => m[0]);
-  const alt = links.find((l) => /rel=["']?alternate/i.test(l)) ?? links[0] ?? '';
-  const href = alt.match(/href=["']([^"']+)["']/i);
-  if (href) link = decode(href[1]);
+  const links = openTags(b, 'link');
+  const alt = links.find((l) => l.includes('rel="alternate"') || l.includes("rel='alternate'")) ?? links[0] ?? '';
+  const href = attr(alt, 'href');
+  if (href) link = decode(href);
   return {
     id: decode(stripCdata(firstTag(b, 'id'))) || link || String(i),
     title: decode(stripCdata(firstTag(b, 'title'))) || '(제목 없음)',
     link,
     pubDate: toMs(firstTag(b, 'published') || firstTag(b, 'updated')),
-    author: decode(stripCdata(innerTag(firstBlock(b, 'author') || '', 'name'))) || undefined,
+    author: decode(stripCdata(firstTag(firstBlock(b, 'author'), 'name'))) || undefined,
   };
 }
 
-function truncateAfterItems(xml, tag, n) {
-  const close = `</${tag}>`;
+// ── Tag scanning without regular expressions ───────────────
+// V8 runs a regex in its bytecode interpreter until it has executed many
+// times; on a Worker isolate that is cold for every cron tick, the previous
+// regex parser spent 8-17ms CPU per pass against a 10ms budget. indexOf-based
+// scanning is JIT-independent and ~10x cheaper here.
+
+/** Index of `<tag` followed by a name-boundary char (`>`, `/` or whitespace),
+ *  at or after `from`; -1 if absent. */
+function findOpen(s, tag, from) {
+  const open = '<' + tag;
+  let a = s.indexOf(open, from);
+  while (a >= 0) {
+    const c = s.charCodeAt(a + open.length);
+    if (c === 62 || c === 47 || c === 32 || c === 10 || c === 13 || c === 9) return a;
+    a = s.indexOf(open, a + 1);
+  }
+  return -1;
+}
+
+/** Up to `max` complete `<tag …>…</tag>` blocks, in document order. */
+function tagBlocks(s, tag, max) {
+  const close = '</' + tag + '>';
+  const out = [];
   let pos = 0;
-  for (let i = 0; i < n; i++) {
-    const at = xml.indexOf(close, pos);
-    if (at < 0) return xml; // fewer than n items — keep everything
-    pos = at + close.length;
+  while (out.length < max) {
+    const a = findOpen(s, tag, pos);
+    if (a < 0) break;
+    const b = s.indexOf(close, a);
+    if (b < 0) break;
+    out.push(s.slice(a, b + close.length));
+    pos = b + close.length;
   }
-  return xml.slice(0, pos);
+  return out;
 }
 
-// Compiled once per (tag, kind) — these run thousands of times per pass.
-const RE_CACHE = new Map();
-function tagRe(tag, kind) {
-  const k = `${kind}:${tag}`;
-  let re = RE_CACHE.get(k);
-  if (!re) {
-    const t = escapeRe(tag);
-    re =
-      kind === 'inner'
-        ? new RegExp(`<${t}\\b[^>]*>([\\s\\S]*?)<\\/${t}>`, 'i')
-        : new RegExp(`<${t}\\b[^>]*>[\\s\\S]*?<\\/${t}>`, kind === 'all' ? 'gi' : 'i');
-    RE_CACHE.set(k, re);
-  }
-  return re;
-}
-
+/** Inner text of the first `<tag …>…</tag>` ('' if absent or self-closing). */
 function firstTag(s, tag) {
-  const m = s.match(tagRe(tag, 'inner'));
-  return m ? m[1].trim() : '';
+  const a = findOpen(s, tag, 0);
+  if (a < 0) return '';
+  const gt = s.indexOf('>', a);
+  if (gt < 0 || s.charCodeAt(gt - 1) === 47) return ''; // self-closing
+  const b = s.indexOf('</' + tag + '>', gt);
+  return b < 0 ? '' : s.slice(gt + 1, b).trim();
 }
-const innerTag = firstTag;
 
+/** The whole first `<tag …>…</tag>` block ('' if absent). */
 function firstBlock(s, tag) {
-  const m = s.match(tagRe(tag, 'block'));
-  return m ? m[0] : '';
+  const a = findOpen(s, tag, 0);
+  if (a < 0) return '';
+  const close = '</' + tag + '>';
+  const b = s.indexOf(close, a);
+  return b < 0 ? '' : s.slice(a, b + close.length);
 }
 
-function matchAll(s, tag) {
-  return [...s.matchAll(tagRe(tag, 'all'))].map((m) => m[0]);
+/** Every opening `<tag …>` tag text (self-closing included). */
+function openTags(s, tag) {
+  const out = [];
+  let pos = 0;
+  for (;;) {
+    const a = findOpen(s, tag, pos);
+    if (a < 0) break;
+    const gt = s.indexOf('>', a);
+    if (gt < 0) break;
+    out.push(s.slice(a, gt + 1));
+    pos = gt + 1;
+  }
+  return out;
+}
+
+/** Value of `name="…"` / `name='…'` inside a tag text, or ''. */
+function attr(tagText, name) {
+  for (const q of ['"', "'"]) {
+    const k = name + '=' + q;
+    const a = tagText.indexOf(k);
+    if (a < 0) continue;
+    const b = tagText.indexOf(q, a + k.length);
+    if (b > 0) return tagText.slice(a + k.length, b);
+  }
+  return '';
 }
 
 function stripCdata(s) {
-  return (s || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim();
+  if (!s) return '';
+  if (!s.includes('<![CDATA[')) return s.trim();
+  return s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim();
 }
 
 function toMs(dateStr) {
@@ -443,12 +497,9 @@ function toMs(dateStr) {
   return Number.isFinite(t) ? t : Date.now();
 }
 
-function escapeRe(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 function decode(s) {
   if (!s) return '';
+  if (!s.includes('&')) return s.trim();
   return s
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')

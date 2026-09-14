@@ -35,8 +35,9 @@ const MAX_ITEMS_PER_FETCH = 40; // per feed, per collection pass
 // Feeds fetched+parsed per pass. The free tier allows 10ms CPU per invocation
 // and a full 22-feed pass measured ~25ms cold, which is exactly how the cron
 // silently died (outcome: exceededCpu). Each pass takes the feeds that have
-// gone longest without an attempt, so every feed cycles every ~6-8 minutes.
-const FEEDS_PER_PASS = 6;
+// gone longest without an attempt, so every feed cycles every ~12 minutes.
+// (6 per pass measured 8-11ms live — no margin.)
+const FEEDS_PER_PASS = 4;
 const MAX_ITEMS_PER_DAY = 150; // per feed, accumulated over the day
 const DAY_TTL_SECONDS = 60 * 60 * 26; // KV entry lives ~26h → auto-wipes next day
 const RETRIES = 2;
@@ -206,7 +207,7 @@ async function collectOne(seed) {
   const feedUrl = seed.feedUrl ?? seed.url;
   const base = { inputUrl: seed.url, feedUrl, title: seed.title, kind: seed.kind, live: seed.live };
   try {
-    const xml = await fetchText(feedUrl);
+    const xml = await fetchText(feedUrl, MAX_ITEMS_PER_FETCH);
     const parsed = parseXml(xml);
     const items = parsed.items
       .filter((it) => it.link || it.title)
@@ -299,7 +300,34 @@ function json(obj, status = 200, cacheControl) {
   return new Response(JSON.stringify(obj), { status, headers });
 }
 
-async function fetchText(url) {
+/** Read a body incrementally and stop once `count` items (`</item>` or
+ *  `</entry>`) have closed — so a 700KB feed costs only the ~40 items we keep
+ *  (CPU is charged for every byte decoded). */
+const ITEM_CLOSE = /<\/(?:item|entry)>/g;
+async function readUntil(body, count) {
+  const reader = body.getReader();
+  const dec = new TextDecoder();
+  let text = '';
+  let seen = 0;
+  let scanFrom = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += dec.decode(value, { stream: true });
+    ITEM_CLOSE.lastIndex = scanFrom;
+    let m;
+    while ((m = ITEM_CLOSE.exec(text))) {
+      if (++seen >= count) {
+        reader.cancel().catch(() => {});
+        return text.slice(0, m.index + m[0].length);
+      }
+    }
+    scanFrom = Math.max(0, text.length - 8); // a close tag may straddle chunks
+  }
+  return text + dec.decode();
+}
+
+async function fetchText(url, stopAfter) {
   let lastErr;
   for (let attempt = 1; attempt <= RETRIES; attempt++) {
     try {
@@ -312,7 +340,7 @@ async function fetchText(url) {
         },
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return await r.text();
+      return stopAfter ? await readUntil(r.body, stopAfter) : await r.text();
     } catch (e) {
       lastErr = e;
       if (attempt < RETRIES) await sleep(600 * attempt);
@@ -375,22 +403,35 @@ function truncateAfterItems(xml, tag, n) {
   return xml.slice(0, pos);
 }
 
+// Compiled once per (tag, kind) — these run thousands of times per pass.
+const RE_CACHE = new Map();
+function tagRe(tag, kind) {
+  const k = `${kind}:${tag}`;
+  let re = RE_CACHE.get(k);
+  if (!re) {
+    const t = escapeRe(tag);
+    re =
+      kind === 'inner'
+        ? new RegExp(`<${t}\\b[^>]*>([\\s\\S]*?)<\\/${t}>`, 'i')
+        : new RegExp(`<${t}\\b[^>]*>[\\s\\S]*?<\\/${t}>`, kind === 'all' ? 'gi' : 'i');
+    RE_CACHE.set(k, re);
+  }
+  return re;
+}
+
 function firstTag(s, tag) {
-  const re = new RegExp(`<${escapeRe(tag)}\\b[^>]*>([\\s\\S]*?)<\\/${escapeRe(tag)}>`, 'i');
-  const m = s.match(re);
+  const m = s.match(tagRe(tag, 'inner'));
   return m ? m[1].trim() : '';
 }
 const innerTag = firstTag;
 
 function firstBlock(s, tag) {
-  const re = new RegExp(`<${escapeRe(tag)}\\b[^>]*>[\\s\\S]*?<\\/${escapeRe(tag)}>`, 'i');
-  const m = s.match(re);
+  const m = s.match(tagRe(tag, 'block'));
   return m ? m[0] : '';
 }
 
 function matchAll(s, tag) {
-  const re = new RegExp(`<${escapeRe(tag)}\\b[^>]*>[\\s\\S]*?<\\/${escapeRe(tag)}>`, 'gi');
-  return [...s.matchAll(re)].map((m) => m[0]);
+  return [...s.matchAll(tagRe(tag, 'all'))].map((m) => m[0]);
 }
 
 function stripCdata(s) {

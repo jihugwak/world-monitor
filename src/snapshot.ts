@@ -1,9 +1,13 @@
 // Client-side reader for the cloud-collected snapshot (feed-snapshot.json).
 //
-// When the user has configured `snapshotUrl` in settings, article panels ask
-// here first. We fetch the whole aggregated document once and memoize it for a
-// short TTL, so a refresh cycle across 20 panels costs a single HTTP request
-// (served from GitHub Pages with permissive CORS — no proxy needed).
+// Article panels ask here first. We fetch EVERY configured snapshot source in
+// parallel (the Cloudflare Worker plus the GitHub Pages fallback), keep the one
+// with the newest `generatedAt`, and memoize it for a short TTL — so a refresh
+// cycle across 20 panels costs one request per source, not per panel.
+//
+// Picking the freshest (rather than "first that answers 200") matters: a
+// collector whose cron has stalled still serves a valid-but-stale document, and
+// we must not let that shadow a fresher sibling.
 
 import { loadSettings } from './settings';
 import type { FeedItem, FetchedFeed } from './types';
@@ -28,15 +32,22 @@ interface SnapshotDoc {
 
 const TTL_MS = 30_000;
 
-// Hard-coded fallback(s) tried after the user's configured snapshotUrl. The
-// GitHub Actions Pages snapshot (5-min cron) backs up the primary Cloudflare
-// Worker (2-min cron) if the Worker is ever unreachable.
+/** A snapshot older than this is "stale": callers should top it up by hitting
+ *  the origin feed directly (see FeedPanel). Generous enough to absorb normal
+ *  cron jitter, tight enough that a dead collector is noticed within minutes. */
+export const STALE_AFTER_MS = 10 * 60_000;
+
+// Hard-coded fallback(s) tried alongside the user's configured snapshotUrl. The
+// GitHub Actions Pages snapshot backs up the primary Cloudflare Worker.
 const FALLBACK_URLS = ['https://jihugwak.github.io/world-monitor/feed-snapshot.json'];
 
 let cache: { at: number; doc: SnapshotDoc } | null = null;
 let inflight: Promise<SnapshotDoc | null> | null = null;
+// Set by invalidateSnapshot(); the next load asks the primary collector to
+// re-collect right now (?refresh=1) instead of just re-reading its store.
+let forceNext = false;
 
-/** Ordered list of snapshot URLs to try: configured primary, then fallbacks. */
+/** Ordered list of snapshot URLs: configured primary, then fallbacks. */
 function snapshotUrls(): string[] {
   const primary = loadSettings().snapshotUrl;
   return [...new Set([primary, ...FALLBACK_URLS].filter((u) => u.length > 0))];
@@ -45,6 +56,47 @@ function snapshotUrls(): string[] {
 /** True when at least one snapshot source is configured. */
 export function snapshotEnabled(): boolean {
   return snapshotUrls().length > 0;
+}
+
+/** Drop the memoized document so the next read hits the network. Called on a
+ *  manual refresh so the button always re-asks the collectors. */
+export function invalidateSnapshot(): void {
+  cache = null;
+  forceNext = true;
+}
+
+/** generatedAt of the snapshot currently in memory (0 if none). */
+export function snapshotGeneratedAt(): number {
+  return cache?.doc.generatedAt ?? 0;
+}
+
+/** True when the in-memory snapshot is older than STALE_AFTER_MS. */
+export function snapshotIsStale(): boolean {
+  const at = snapshotGeneratedAt();
+  return at > 0 && Date.now() - at > STALE_AFTER_MS;
+}
+
+function withRefresh(url: string): string {
+  try {
+    const u = new URL(url);
+    u.searchParams.set('refresh', '1');
+    return u.href;
+  } catch {
+    return url;
+  }
+}
+
+async function fetchDoc(url: string, signal?: AbortSignal): Promise<SnapshotDoc | null> {
+  try {
+    const r = await fetch(url, { signal, cache: 'no-store' });
+    if (!r.ok) return null;
+    const doc = (await r.json()) as SnapshotDoc;
+    if (!doc || !Array.isArray(doc.feeds)) return null;
+    if (typeof doc.generatedAt !== 'number') doc.generatedAt = 0;
+    return doc;
+  } catch {
+    return null;
+  }
 }
 
 async function loadSnapshot(signal?: AbortSignal): Promise<SnapshotDoc | null> {
@@ -56,22 +108,25 @@ async function loadSnapshot(signal?: AbortSignal): Promise<SnapshotDoc | null> {
   // Coalesce the burst of concurrent panel refreshes into one request cycle.
   if (inflight) return inflight;
 
+  const force = forceNext;
+  forceNext = false;
+
   inflight = (async () => {
     try {
-      for (const url of urls) {
-        try {
-          const r = await fetch(url, { signal, cache: 'no-store' });
-          if (!r.ok) continue;
-          const doc = (await r.json()) as SnapshotDoc;
-          if (!doc || !Array.isArray(doc.feeds)) continue;
-          cache = { at: Date.now(), doc };
-          return doc;
-        } catch {
-          /* try the next source */
-        }
+      const primary = loadSettings().snapshotUrl;
+      const docs = await Promise.all(
+        urls.map((u) => fetchDoc(force && u === primary ? withRefresh(u) : u, signal)),
+      );
+      let best: SnapshotDoc | null = null;
+      for (const d of docs) {
+        if (d && (!best || d.generatedAt > best.generatedAt)) best = d;
       }
-      // Everything failed — serve a stale cache if we have one, else null so
-      // the caller fetches the origin directly.
+      // Never regress: a stale cache that's newer than everything the network
+      // just returned stays in place.
+      if (best && (!cache || best.generatedAt >= cache.doc.generatedAt)) {
+        cache = { at: Date.now(), doc: best };
+        return best;
+      }
       return cache ? cache.doc : null;
     } finally {
       inflight = null;
@@ -110,16 +165,28 @@ export async function resolveLiveVideoId(
   }
 }
 
+export interface SnapshotResult extends FetchedFeed {
+  /** When the collector produced this document. */
+  generatedAt: number;
+  /** True if the document is older than STALE_AFTER_MS. */
+  stale: boolean;
+}
+
 /** Return pre-parsed items for a feed from the snapshot, or null to signal the
- *  caller should fetch the origin directly (snapshot off, stale, or missing). */
+ *  caller should fetch the origin directly (snapshot off or missing). */
 export async function getSnapshotFeed(
   feedUrl: string,
   inputUrl: string,
   signal?: AbortSignal,
-): Promise<FetchedFeed | null> {
+): Promise<SnapshotResult | null> {
   const doc = await loadSnapshot(signal);
   if (!doc) return null;
   const f = doc.feeds.find((x) => x.feedUrl === feedUrl || x.inputUrl === inputUrl);
   if (!f || !f.ok || f.items.length === 0) return null;
-  return { title: f.title, items: f.items };
+  return {
+    title: f.title,
+    items: f.items,
+    generatedAt: doc.generatedAt,
+    stale: Date.now() - doc.generatedAt > STALE_AFTER_MS,
+  };
 }

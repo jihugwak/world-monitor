@@ -17,11 +17,13 @@
   { "url": "https://www.youtube.com/@dwnews", "feedUrl": "https://www.youtube.com/feeds/videos.xml?channel_id=UCknLrEdhRCp1aegoMqRaCZg", "title": "DW News", "kind": "youtube", "live": true },
 
   { "url": "https://feeds.feedburner.com/geeknews-feed", "title": "GeekNews", "kind": "rss" },
-  { "url": "https://news.ycombinator.com/rss", "title": "Hacker News", "kind": "rss" },
+  { "url": "https://hnrss.org/frontpage", "title": "Hacker News", "kind": "rss",
+    "replaces": ["https://news.ycombinator.com/rss"] },
   { "url": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "title": "NYT World", "kind": "rss" },
 
   { "url": "https://www.technologyreview.com/topic/artificial-intelligence/feed/", "title": "MIT Tech Review · AI", "kind": "rss" },
-  { "url": "https://venturebeat.com/category/ai/feed/", "title": "VentureBeat · AI", "kind": "rss" },
+  { "url": "https://techcrunch.com/category/artificial-intelligence/feed/", "title": "TechCrunch · AI", "kind": "rss",
+    "replaces": ["https://venturebeat.com/category/ai/feed/"] },
   { "url": "https://www.wired.com/feed/tag/ai/latest/rss", "title": "WIRED · AI", "kind": "rss" },
   { "url": "https://deepmind.google/blog/rss.xml", "title": "Google DeepMind", "kind": "rss" },
   { "url": "https://openai.com/news/rss.xml", "title": "OpenAI", "kind": "rss" }

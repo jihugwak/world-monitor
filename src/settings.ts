@@ -22,8 +22,10 @@ export interface Settings {
   snapshotUrl: string;
 }
 
+// Our own Worker's XML-only proxy (see worker/). The public keyless proxies
+// this used to list (corsproxy.io, allorigins) have shut down / gone keyed.
 export const DEFAULT_PROXIES: ProxyEntry[] = [
-  { template: 'https://corsproxy.io/?{urlEnc}' },
+  { template: 'https://world-monitor-feeds.jihu-worldmon.workers.dev/proxy?url={urlEnc}' },
   { template: 'https://api.allorigins.win/raw?url={urlEnc}' },
 ];
 
@@ -67,10 +69,21 @@ function sanitize(raw: unknown): Settings {
   const snapshotUrl =
     typeof obj.snapshotUrl === 'string' ? obj.snapshotUrl.trim() : DEFAULT_SNAPSHOT_URL;
   return {
-    proxies: proxies && proxies.length > 0 ? proxies : DEFAULT_PROXIES.slice(),
+    proxies: migrateProxies(proxies),
     refreshIntervalMin: interval,
     snapshotUrl,
   };
+}
+
+/** Saved proxy lists predate the Worker proxy and may still list the dead
+ *  keyless corsproxy.io endpoint: drop that, and make sure our own proxy is
+ *  tried first. User-added entries are otherwise preserved. */
+function migrateProxies(saved: ProxyEntry[] | null): ProxyEntry[] {
+  const own = DEFAULT_PROXIES[0].template;
+  const kept = (saved ?? []).filter(
+    (p) => p.template !== own && !/^https:\/\/corsproxy\.io\/\?\{url/.test(p.template),
+  );
+  return [{ template: own }, ...(kept.length > 0 ? kept : DEFAULT_PROXIES.slice(1))];
 }
 
 export function clampInterval(n: number): number {

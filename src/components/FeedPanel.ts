@@ -1,6 +1,6 @@
 import { fetchAndParse, resolveFeedUrl } from '@/feeds';
-import { getSnapshotFeed } from '@/snapshot';
-import type { FeedItem, FeedStatus, StoredFeed } from '@/types';
+import { getSnapshotFeed, invalidateSnapshot } from '@/snapshot';
+import type { FeedItem, FeedStatus, FetchedFeed, StoredFeed } from '@/types';
 import { escapeAttr, escapeHtml, formatRelative } from '@/util';
 
 // The cloud snapshot accumulates a full day of items (per feed) — show them all
@@ -79,7 +79,7 @@ export class FeedPanel {
     refreshBtn.className = 'panel-action-btn';
     refreshBtn.title = '새로고침';
     refreshBtn.textContent = '↻';
-    refreshBtn.addEventListener('click', () => void this.refresh());
+    refreshBtn.addEventListener('click', () => void this.refresh({ force: true }));
 
     const openBtn = document.createElement('button');
     openBtn.className = 'panel-action-btn';
@@ -173,7 +173,21 @@ export class FeedPanel {
     this.content.innerHTML = `<ul class="feed-items">${html}</ul>`;
   }
 
-  async refresh(): Promise<void> {
+  /** Merge origin items over snapshot items (newest wins on dupes), newest-first. */
+  private static mergeItems(base: FeedItem[], extra: FeedItem[]): FeedItem[] {
+    const seen = new Map<string, FeedItem>();
+    const keyOf = (it: FeedItem) => it.id || it.link;
+    for (const it of base) seen.set(keyOf(it), it);
+    for (const it of extra) seen.set(keyOf(it), it);
+    return [...seen.values()].sort((a, b) => b.pubDate - a.pubDate);
+  }
+
+  /**
+   * @param opts.force  Manual refresh: bypass the memoized snapshot so the
+   *                    collectors are re-asked even inside the 30s TTL.
+   */
+  async refresh(opts: { force?: boolean } = {}): Promise<void> {
+    if (opts.force) invalidateSnapshot();
     if (this.inFlight) this.inFlight.abort();
     const ctrl = new AbortController();
     this.inFlight = ctrl;
@@ -197,10 +211,27 @@ export class FeedPanel {
         return;
       }
       // Prefer the cloud snapshot (pre-parsed, no CORS proxy) when enabled;
-      // fall back to fetching the origin directly if it's off/stale/missing.
+      // fall back to fetching the origin directly if it's off/missing.
       const snap = await getSnapshotFeed(this.feed.feedUrl, this.feed.inputUrl, ctrl.signal);
       if (ctrl.signal.aborted) return;
-      const result = snap ?? (await fetchAndParse(this.feed.feedUrl, ctrl.signal));
+      let result: FetchedFeed;
+      let topped = false;
+      if (!snap) {
+        result = await fetchAndParse(this.feed.feedUrl, ctrl.signal);
+      } else if (snap.stale) {
+        // The collectors have gone quiet (cron stalled, Pages throttled…).
+        // Top the day's accumulated items up with a live read of the origin so
+        // a refresh still surfaces new articles; keep the snapshot on failure.
+        try {
+          const live = await fetchAndParse(this.feed.feedUrl, ctrl.signal);
+          result = { title: live.title || snap.title, items: FeedPanel.mergeItems(snap.items, live.items) };
+          topped = true;
+        } catch {
+          result = snap;
+        }
+      } else {
+        result = snap;
+      }
       if (ctrl.signal.aborted) return;
       if (result.title && result.title !== this.feed.title) {
         this.feed.title = result.title;
@@ -210,7 +241,12 @@ export class FeedPanel {
       this.renderItems(result.items);
       this.lastGoodItems = result.items;
       this.hooks.onItems?.(this.feed.id, this.feed.title, result.items);
-      this.setStatus('live');
+      if (snap?.stale && !topped) {
+        const ago = Math.round((Date.now() - snap.generatedAt) / 60_000);
+        this.setStatus('cached', `수집 서버 스냅샷이 오래됨 (${ago}분 전) — 원본 직접 읽기 실패`);
+      } else {
+        this.setStatus('live');
+      }
     } catch (e) {
       if (ctrl.signal.aborted) return;
       const msg = e instanceof Error ? e.message : '알 수 없는 오류';

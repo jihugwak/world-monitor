@@ -6,6 +6,7 @@ import { LiveWall } from '@/components/LiveWall';
 import { SettingsDialog } from '@/components/SettingsDialog';
 import { Ticker } from '@/components/Ticker';
 import { loadSettings, onSettingsChange } from '@/settings';
+import { invalidateSnapshot } from '@/snapshot';
 import { loadFeeds, loadTheme, makeId, saveFeeds, saveTheme } from '@/storage';
 import type { FeedKind, StoredFeed } from '@/types';
 import seedFeedsData from '@/data/seed-feeds.json';
@@ -21,6 +22,9 @@ interface SeedFeed {
   live?: boolean;
   /** Resolved feed URL for cases where the handle (`@xxx`) is unreachable. */
   feedUrl?: string;
+  /** Former seed URLs this entry supersedes (source died / blocks bots).
+   *  Saved feeds still pointing at one of these are rewritten in place. */
+  replaces?: string[];
 }
 
 // Seed list lives in src/data/seed-feeds.json so the CI collector
@@ -184,7 +188,9 @@ export class App {
     document.addEventListener('click', this.linkClickHandler);
 
     document.getElementById('btn-add')!.addEventListener('click', () => void this.handleAdd());
-    document.getElementById('btn-refresh-all')!.addEventListener('click', () => void this.refreshAll());
+    document
+      .getElementById('btn-refresh-all')!
+      .addEventListener('click', () => void this.refreshAll({ force: true }));
     document.getElementById('btn-theme')!.addEventListener('click', () => this.toggleTheme());
     document.getElementById('btn-ticker')!.addEventListener('click', () => this.toggleTicker());
     document.getElementById('btn-settings')!.addEventListener('click', () => void this.settingsDialog.open());
@@ -207,6 +213,19 @@ export class App {
     let added = false;
     let migrated = false;
     for (const s of SEED_FEEDS) {
+      // Retired source → point the saved entry at its replacement, keeping the
+      // panel's position and id.
+      for (const old of s.replaces ?? []) {
+        const stale = existingByInputUrl.get(old);
+        if (!stale || existingByInputUrl.has(s.url)) continue;
+        stale.inputUrl = s.url;
+        stale.feedUrl = s.feedUrl ?? s.url;
+        stale.title = s.title;
+        stale.kind = s.kind;
+        existingByInputUrl.delete(old);
+        existingByInputUrl.set(s.url, stale);
+        migrated = true;
+      }
       const existing = existingByInputUrl.get(s.url);
       if (existing) {
         // Backfill live flag onto already-saved seed feeds (pre-feature data).
@@ -304,7 +323,8 @@ export class App {
     this.liveWall.setFeeds(this.feeds);
   }
 
-  private async refreshAll(): Promise<void> {
+  private async refreshAll(opts: { force?: boolean } = {}): Promise<void> {
+    if (opts.force) invalidateSnapshot();
     await Promise.allSettled([
       ...Array.from(this.panels.values()).map((p) => p.refresh()),
       this.liveWall.refreshAll(),

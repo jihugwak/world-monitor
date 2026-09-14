@@ -4,6 +4,11 @@
 //   GET /feed-snapshot.json → the CURRENT day's accumulated feed items (KST),
 //        newest-first, deduped. Items pile up from 00:00 KST and reset at the
 //        next 00:00 (previous day's KV entry auto-expires). Served with CORS.
+//        Add ?refresh=1 (manual refresh button) to re-collect right now when the
+//        stored copy is older than MANUAL_REFRESH_MIN_AGE_MS.
+//   GET /proxy?url=https://… → CORS proxy restricted to RSS/Atom/XML bodies, so
+//        the app can read user-added feeds the cron doesn't know about (the
+//        public keyless proxies it used to rely on have all shut down).
 //   GET /live?channel=UC… → resolves a channel's currently-live videoId
 //        server-side (no CORS), so mobile browsers can show live tiles that a
 //        client-side scrape can't reach.
@@ -14,6 +19,14 @@
 import SEEDS from '../../src/data/seed-feeds.json';
 
 const SERVE_TTL = 30; // seconds downstream may reuse the snapshot
+// If a request finds the stored snapshot older than this, re-collect in the
+// background (self-heal when the cron trigger stalls). Slightly above the cron
+// period so a healthy cron never triggers it.
+const REFRESH_IF_OLDER_MS = 3 * 60_000;
+// ?refresh=1 re-collects synchronously if the stored copy is at least this old.
+// Keeps a click-happy user (and KV's 1,000 writes/day free tier) in check.
+const MANUAL_REFRESH_MIN_AGE_MS = 60_000;
+const PROXY_MAX_BYTES = 2 * 1024 * 1024;
 const LIVE_TTL = 60; // seconds to cache a /live lookup
 const FETCH_TIMEOUT_MS = 8000;
 const MAX_ITEMS_PER_FETCH = 40; // per feed, per collection pass
@@ -44,16 +57,27 @@ export default {
       return handleLive(url);
     }
 
+    if (url.pathname.endsWith('/proxy')) {
+      return handleProxy(url);
+    }
+
     if (url.pathname.endsWith('/feed-snapshot.json')) {
+      const manual = url.searchParams.get('refresh') === '1';
       let stored = await env.SNAPSHOT.get(dayKey());
-      if (!stored) {
-        // First request of a fresh day (before the first cron fired): seed it.
-        stored = JSON.stringify(await accumulate(env));
+      const age = stored ? Date.now() - generatedAtOf(stored) : Infinity;
+      if (!stored || (manual && age >= MANUAL_REFRESH_MIN_AGE_MS)) {
+        // First request of a fresh day (before the first cron fired), or the
+        // user hit refresh: collect now and answer with the fresh document.
+        stored = JSON.stringify(await accumulateOnce(env));
+      } else if (age > REFRESH_IF_OLDER_MS) {
+        // Cron stalled? Serve what we have now, refresh behind the response so
+        // the next poll gets fresh items.
+        ctx.waitUntil(accumulateOnce(env));
       }
       return new Response(stored, {
         headers: {
           'content-type': 'application/json; charset=utf-8',
-          'cache-control': `public, max-age=${SERVE_TTL}`,
+          'cache-control': manual ? 'no-store' : `public, max-age=${SERVE_TTL}`,
           ...CORS,
         },
       });
@@ -68,6 +92,22 @@ export default {
 };
 
 // ── Daily accumulation ─────────────────────────────────────
+
+// Coalesce concurrent triggers inside one isolate into a single collection so
+// a burst of clients doesn't fan out into parallel passes (and KV writes).
+let refreshPromise = null;
+function accumulateOnce(env) {
+  if (!refreshPromise) {
+    refreshPromise = accumulate(env).finally(() => (refreshPromise = null));
+  }
+  return refreshPromise;
+}
+
+/** Cheap peek at `generatedAt` without parsing the whole document. */
+function generatedAtOf(stored) {
+  const m = /"generatedAt":\s*(\d+)/.exec(stored.slice(0, 200));
+  return m ? Number(m[1]) : 0;
+}
 
 function kstDate(ts = Date.now()) {
   return new Date(ts + KST_OFFSET_MS).toISOString().slice(0, 10); // YYYY-MM-DD
@@ -105,6 +145,7 @@ function mergeDay(prev, fresh) {
       kind: ff.kind,
       live: ff.live,
       ok: ff.ok || prevItems.length > 0,
+      error: ff.ok ? undefined : ff.error,
       items,
     };
   });
@@ -136,6 +177,40 @@ async function collectOne(seed) {
   } catch (e) {
     return { ...base, ok: false, error: String(e && e.message ? e.message : e), items: [] };
   }
+}
+
+// ── XML-only CORS proxy for user-added feeds ───────────────
+
+async function handleProxy(url) {
+  const target = url.searchParams.get('url') || '';
+  let t;
+  try {
+    t = new URL(target);
+  } catch {
+    return json({ error: 'bad url' }, 400);
+  }
+  if (t.protocol !== 'https:' && t.protocol !== 'http:') {
+    return json({ error: 'bad scheme' }, 400);
+  }
+  let body;
+  try {
+    body = await fetchText(t.href);
+  } catch (e) {
+    return json({ error: String(e && e.message ? e.message : e) }, 502);
+  }
+  if (body.length > PROXY_MAX_BYTES) return json({ error: 'too large' }, 413);
+  // Only relay things that look like a feed — this is not a general proxy.
+  const head = body.slice(0, 4000);
+  if (!/<(\?xml|rss|feed|rdf:RDF)\b/i.test(head)) {
+    return json({ error: 'not a feed' }, 415);
+  }
+  return new Response(body, {
+    headers: {
+      'content-type': 'application/xml; charset=utf-8',
+      'cache-control': `public, max-age=${SERVE_TTL}`,
+      ...CORS,
+    },
+  });
 }
 
 // ── Live videoId resolution (server-side, no CORS) ─────────

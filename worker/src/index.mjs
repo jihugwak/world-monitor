@@ -234,7 +234,9 @@ async function handleProxy(url) {
   }
   let body;
   try {
-    body = await fetchText(t.href);
+    // Same early-stop read as the collector: the app only shows the newest
+    // items, and a full 700KB feed costs 30-60ms CPU to decode.
+    body = await fetchText(t.href, MAX_ITEMS_PER_FETCH);
   } catch (e) {
     return json({ error: String(e && e.message ? e.message : e) }, 502);
   }
@@ -244,6 +246,7 @@ async function handleProxy(url) {
   if (!/<(\?xml|rss|feed|rdf:RDF)\b/i.test(head)) {
     return json({ error: 'not a feed' }, 415);
   }
+  body = closeRoot(body, head);
   return new Response(body, {
     headers: {
       'content-type': 'application/xml; charset=utf-8',
@@ -251,6 +254,15 @@ async function handleProxy(url) {
       ...CORS,
     },
   });
+}
+
+/** The early-stop read leaves the root element open; the browser's DOMParser
+ *  (unlike our scanner) needs a well-formed document, so close it. */
+function closeRoot(body, head) {
+  if (/<\/(rss|feed|rdf:RDF)>\s*$/.test(body.slice(-40))) return body;
+  if (/<feed[\s>]/i.test(head)) return body + '\n</feed>';
+  if (/<rdf:RDF[\s>]/i.test(head)) return body + '\n</rdf:RDF>';
+  return body + '\n</channel></rss>';
 }
 
 // ── Live videoId resolution (server-side, no CORS) ─────────

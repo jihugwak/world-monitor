@@ -291,6 +291,8 @@ async function liveVideoId(cid) {
       /<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})"/,
     );
     if (m) return m[1];
+    const v = liveIdFromWatchData(html);
+    if (v) return v;
   } catch {
     /* fall through */
   }
@@ -302,6 +304,18 @@ async function liveVideoId(cid) {
     /* none */
   }
   return null;
+}
+
+/** YouTube serves Cloudflare's egress a degraded /live page: the player
+ *  response is stripped and the canonical tag is literally `href="undefined"`
+ *  (seen 2026-09-21 for every channel). The watch page's ytInitialData still
+ *  names the video under `currentVideoEndpoint`, and a truly live one carries
+ *  `"isLive":true`; an offline channel's /live has neither. */
+function liveIdFromWatchData(html) {
+  const at = html.indexOf('"currentVideoEndpoint"');
+  if (at < 0 || !html.includes('"isLive":true')) return null;
+  const m = html.slice(at, at + 600).match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+  return m ? m[1] : null;
 }
 
 // ── HTTP + XML helpers ─────────────────────────────────────

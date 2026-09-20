@@ -16,6 +16,14 @@ export async function fetchYouTubeLiveVideoId(
     const html = await fetchText(`https://www.youtube.com/channel/${channelId}/live`, signal);
     const canonical = html.match(/<link rel="canonical" href="https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})"/);
     if (canonical) return canonical[1];
+    // Degraded variant (canonical is `href="undefined"`, player response
+    // stripped): ytInitialData still names the live video. Same logic as the
+    // Worker's liveIdFromWatchData().
+    const at = html.indexOf('"currentVideoEndpoint"');
+    if (at >= 0 && html.includes('"isLive":true')) {
+      const m = html.slice(at, at + 600).match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+      if (m) return m[1];
+    }
   } catch {
     /* fall through */
   }

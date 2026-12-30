@@ -11,6 +11,28 @@ export interface LiveWallHooks {
 
 const PRIMARY_KEY = 'fm-live-primary';
 
+/** Browsers pause (or keep muted) a video that is unmuted before the user has
+ *  interacted with the page. Runs `cb` once sound is allowed: on the first
+ *  gesture, or right away where autoplay with sound is permitted (Electron). */
+function whenSoundAllowed(cb: () => void): void {
+  let done = false;
+  let ctx: AudioContext | null = null;
+  const events = ['pointerup', 'keydown'] as const;
+  const unlock = () => {
+    if (done) return;
+    done = true;
+    for (const ev of events) window.removeEventListener(ev, unlock, true);
+    if (ctx) void ctx.close();
+    cb();
+  };
+  for (const ev of events) window.addEventListener(ev, unlock, true);
+  try {
+    // An AudioContext only reaches "running" by itself if autoplay is allowed.
+    ctx = new AudioContext();
+    ctx.onstatechange = () => { if (ctx?.state === 'running') unlock(); };
+  } catch { /* no Web Audio: wait for a gesture */ }
+}
+
 export class LiveWall {
   public readonly element: HTMLElement;
   private tiles = new Map<string, LiveTile>();
@@ -18,6 +40,9 @@ export class LiveWall {
   private hooks: LiveWallHooks;
   private hintEl: HTMLElement;
   private primaryId: string | null;
+  /** The one tile that plays with sound (null = everything muted). */
+  private soundId: string | null;
+  private soundAllowed = false;
   private resizeObserver: ResizeObserver;
 
   constructor(focus: FocusOverlay, hooks: LiveWallHooks) {
@@ -37,6 +62,11 @@ export class LiveWall {
     this.element.appendChild(this.hintEl);
 
     this.primaryId = localStorage.getItem(PRIMARY_KEY);
+    this.soundId = this.primaryId;
+    whenSoundAllowed(() => {
+      this.soundAllowed = true;
+      this.applySound();
+    });
 
     this.hintEl.addEventListener('dragover', (e) => {
       if (!e.dataTransfer?.types.includes('text/feed-id')) return;
@@ -80,6 +110,7 @@ export class LiveWall {
           onPromote: (id) => this.setPrimary(id),
           onDemote: () => this.setPrimary(null),
           onLiveChange: () => this.handleLiveChange(),
+          onToggleSound: (id) => this.toggleSound(id),
         });
         this.tiles.set(f.id, tile);
         this.element.appendChild(tile.element);
@@ -90,6 +121,7 @@ export class LiveWall {
       this.primaryId = null;
       localStorage.removeItem(PRIMARY_KEY);
     }
+    if (this.soundId && !this.tiles.has(this.soundId)) this.soundId = null;
 
     this.renderLayout();
   }
@@ -101,9 +133,21 @@ export class LiveWall {
       if (!t || !t.hasLive) return; // can't promote a non-live tile
     }
     this.primaryId = next;
+    this.soundId = next; // the large tile takes over the sound
     if (next) localStorage.setItem(PRIMARY_KEY, next);
     else localStorage.removeItem(PRIMARY_KEY);
     this.renderLayout();
+  }
+
+  private toggleSound(id: string): void {
+    this.soundId = this.soundId === id ? null : id;
+    this.applySound();
+  }
+
+  private applySound(): void {
+    for (const [id, tile] of this.tiles) {
+      tile.setSound(this.soundAllowed && id === this.soundId);
+    }
   }
 
   private handleLiveChange(): void {
@@ -131,6 +175,7 @@ export class LiveWall {
     for (const tile of this.tiles.values()) {
       tile.setFeatured(tile === primaryTile);
     }
+    this.applySound();
   }
 
   /** Lay out the promoted state: featured tile spans the left half (`grid-column: 1`,
@@ -180,6 +225,7 @@ interface TileHooks {
   onPromote: (id: string) => void;
   onDemote: (id: string) => void;
   onLiveChange: () => void;
+  onToggleSound: (id: string) => void;
 }
 
 class LiveTile {
@@ -191,11 +237,13 @@ class LiveTile {
   private tileHooks: TileHooks;
   private frameEl: HTMLElement;
   private promoteBtn: HTMLButtonElement;
+  private soundBtn: HTMLButtonElement;
   private items: FeedItem[] = [];
   private videoId: string | null = null;
   private mountedVideoId: string | null = null;
   private inFlight: AbortController | null = null;
   private featured = false;
+  private sound = false;
 
   constructor(feed: StoredFeed, focus: FocusOverlay, hooks: LiveWallHooks, tileHooks: TileHooks) {
     this.feed = feed;
@@ -219,6 +267,7 @@ class LiveTile {
       <div class="live-tile-bar">
         <span class="live-dot"></span>
         <span class="live-tile-name">${escapeHtml(feed.title.replace(/\s*LIVE$/i, ''))}</span>
+        <button class="live-tile-sound" type="button" aria-pressed="false" aria-label="소리 켜기" title="소리 켜기">🔇</button>
         <span class="live-tile-tag">LIVE</span>
       </div>`;
     this.frameEl = this.element.querySelector<HTMLElement>('.live-tile-frame')!;
@@ -230,6 +279,12 @@ class LiveTile {
       else this.tileHooks.onPromote(this.feed.id);
     });
 
+    this.soundBtn = this.element.querySelector<HTMLButtonElement>('.live-tile-sound')!;
+    this.soundBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.tileHooks.onToggleSound(this.feed.id);
+    });
+
     const openFocus = (e: Event) => {
       if ((e.target as HTMLElement).tagName === 'IFRAME') return;
       if ((e.target as HTMLElement).closest('.live-tile-promote')) return;
@@ -237,6 +292,7 @@ class LiveTile {
     };
     this.element.addEventListener('click', openFocus);
     this.element.addEventListener('keydown', (e) => {
+      if ((e.target as HTMLElement).closest('button')) return; // let buttons handle their own keys
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         this.focus.open({ feed: this.feed, videoId: this.videoId, items: this.items });
@@ -262,16 +318,25 @@ class LiveTile {
     this.promoteBtn.textContent = featured ? '⤡' : '⤢';
     this.promoteBtn.title = featured ? '작게 보기' : '크게 보기';
     this.promoteBtn.setAttribute('aria-label', featured ? '작게 보기' : '크게 보기');
-    this.syncMute();
     // Demoting an offline tile: drop the iframe so the tile can show its
     // "라이브 시작 대기 중" placeholder cleanly when it isn't live.
     if (!featured && !this.videoId) this.unmountIframe();
   }
 
-  /** Push the current mute state to the iframe via the YouTube IFrame API.
-   *  Featured (large) tile plays with sound; small tiles stay muted. */
+  setSound(on: boolean): void {
+    if (this.sound === on) return;
+    this.sound = on;
+    const label = on ? '소리 끄기' : '소리 켜기';
+    this.soundBtn.textContent = on ? '🔊' : '🔇';
+    this.soundBtn.title = label;
+    this.soundBtn.setAttribute('aria-label', label);
+    this.soundBtn.setAttribute('aria-pressed', String(on));
+    this.syncMute();
+  }
+
+  /** Push the current mute state to the iframe via the YouTube IFrame API. */
   private syncMute(): void {
-    this.postCommand(this.featured ? 'unMute' : 'mute');
+    this.postCommand(this.sound ? 'unMute' : 'mute');
   }
 
   /** Send a YouTube IFrame API command without reloading the embed —
@@ -373,10 +438,12 @@ class LiveTile {
     iframe.setAttribute('frameborder', '0');
     iframe.loading = 'lazy';
     // Resync mute when the embed finishes loading — the player ignores
-    // postMessage commands until it's ready, so a small delay catches the
-    // case where setFeatured fired before the iframe was alive.
+    // postMessage commands until it's ready, which can take a few seconds when
+    // many embeds load at once, so send it more than once.
     iframe.addEventListener('load', () => {
-      window.setTimeout(() => this.syncMute(), 250);
+      for (const ms of [250, 1500, 4000]) {
+        window.setTimeout(() => { if (this.sound) this.syncMute(); }, ms);
+      }
     });
     this.frameEl.insertBefore(iframe, this.promoteBtn);
   }
